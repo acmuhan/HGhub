@@ -470,16 +470,38 @@ mod tests {
     #[ignore = "联网测试：依赖上游实时播放地址，手动用 --ignored 运行"]
     async fn live_play_chain() {
         use crate::net::edge;
-        let play = edge(
+        // 和应用里的 api_play 保持一致：先走新接口，再退回旧接口。
+        let primary = edge(
             &crate::net::base(),
-            "GET",
-            "/api/videos/117/play?ep=3&page_texts=0",
-            None,
+            "POST",
+            "/api/videos/117/episodes/3/playback",
+            Some(serde_json::json!({})),
             None,
         )
         .await
-        .expect("play api");
-        let url = play["video_url"].as_str().expect("video_url").to_string();
+        .expect("playback api");
+        let pick = |v: &serde_json::Value| {
+            v["streams"]["main"]
+                .as_str()
+                .or_else(|| v["video_url"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let url = match pick(&primary) {
+            Some(url) => url,
+            None => {
+                let legacy = edge(
+                    &crate::net::base(),
+                    "GET",
+                    "/api/videos/117/play?ep=3&page_texts=0",
+                    None,
+                    None,
+                )
+                .await
+                .expect("legacy play api");
+                pick(&legacy).expect("play url")
+            }
+        };
         println!("play url: {}", &url[..url.len().min(90)]);
         let (_, bytes) = fetch_bytes(&url).await.expect("fetch playlist");
         let text = String::from_utf8_lossy(&bytes);

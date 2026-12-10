@@ -1,7 +1,9 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 业务接口走加密通道：站点把 `/api/**` 按作用域拆成 4 个端点
+//! （`/api/{user,playback,public,dynamic}/request`），由 [`edge`] 把业务路径
+//! 映射到对应作用域，实际握手与加解密在 [`crate::edge_crypto`]。
+//! 旧的 `/api/edge/request` 已停用（503「接口已停用」）。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -97,6 +99,8 @@ pub fn set_base(url: &str) -> Result<String, String> {
         let _ = std::fs::write(path, json!({ "base": next }).to_string());
     }
     if previous != next {
+        // 换了站点，旧线路的加密会话（密钥里含 site）不能留。
+        crate::edge_crypto::clear_sessions();
         crate::playback_log::record(
             "line.changed",
             json!({
@@ -161,7 +165,9 @@ fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<req
 
 /// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
 /// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
-async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
+pub(crate) async fn client_for(
+    raw: &str,
+) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
@@ -451,20 +457,88 @@ fn edge_operation(path: &str) -> &'static str {
     }
 }
 
-/// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
-fn edge_redirect_target(
-    current: &url::Url,
-    status: u16,
-    location: &str,
-    guest_get: bool,
-) -> Result<url::Url, String> {
-    if !guest_get || !matches!(status, 301 | 302 | 303) {
-        return Err("业务接口重定向已拒绝".into());
+/// 业务路径 → 加密作用域（与官网 `encryptedAPIRoutes` 对齐）。
+///
+/// 没命中任何规则的读接口归 `dynamic`，写接口归 `user`，避免把账号操作发错通道。
+fn scope_for(method: &str, path: &str) -> Result<&'static str, String> {
+    let path = path.split('?').next().unwrap_or("");
+    let method = method.to_ascii_uppercase();
+    let write = method == "POST" || method == "DELETE";
+
+    // 账号与个人中心
+    if path.starts_with("/api/account/") || path.starts_with("/api/users/me") {
+        return Ok("user");
     }
-    network_policy::redirect_target(current, location)
+    // 播放地址（必须在 `/api/videos/{id}` 归 dynamic 之前判断）
+    if path.contains("/playback") || path.ends_with("/play") {
+        return Ok("playback");
+    }
+    // 媒体预演 / 贴片
+    if path.starts_with("/api/media/") && (path.contains("playback") || path.contains("preroll")) {
+        return Ok("playback");
+    }
+    // 互动类写操作
+    if write {
+        let interactive = [
+            "/like",
+            "/collect",
+            "/comments",
+            "/follow",
+            "/visit",
+            "/rating",
+            "/report",
+            "/feedback",
+            "/guest-like",
+            "/guest-comments",
+            "/share",
+        ];
+        if interactive.iter().any(|suffix| path.contains(suffix)) {
+            return Ok("user");
+        }
+        if path.starts_with("/api/posts/") || path.starts_with("/api/videos/") {
+            return Ok("user");
+        }
+        if path.starts_with("/api/users/") {
+            return Ok("user");
+        }
+    }
+    // 列表 / 分类 / 排行 / 帖子列表
+    let video_list = path == "/api/videos"
+        || path.starts_with("/api/videos/category/")
+        || path.starts_with("/api/videos/sort/")
+        || path.starts_with("/api/videos/tag/")
+        || path.starts_with("/api/videos/user/")
+        || path.starts_with("/api/videos/long")
+        || path.starts_with("/api/videos/report-reasons")
+        || (path.starts_with("/api/videos/") && path.ends_with("/related"));
+    if video_list {
+        return Ok("public");
+    }
+    let post_list = path == "/api/posts"
+        || path.starts_with("/api/posts/category/")
+        || path.starts_with("/api/posts/tag/")
+        || path.starts_with("/api/posts/user/")
+        || (path.starts_with("/api/posts/")
+            && (path.ends_with("/adjacent") || path.ends_with("/related")));
+    if post_list {
+        return Ok("public");
+    }
+    if path.starts_with("/api/ranks/")
+        || path.starts_with("/api/feed/")
+        || path.starts_with("/api/home/")
+        || path.starts_with("/api/search/hot")
+        || path.starts_with("/api/search/suggest")
+        || path.starts_with("/api/search/tags/hot")
+        || path.starts_with("/api/site/")
+        || path.starts_with("/api/tags")
+        || path.starts_with("/api/topics")
+    {
+        return Ok("public");
+    }
+    Ok("dynamic")
 }
 
-/// 业务请求：走边缘信封。
+/// 业务请求：按作用域走加密通道，返回业务数据（`status == 1` 时的 `data`）。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -483,6 +557,7 @@ pub async fn edge(
     {
         return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
     }
+    let scope = scope_for(method, path)?;
     let (encoded, ctype) = match &body {
         Some(v) => (
             B64.encode(serde_json::to_vec(v).map_err(|e| e.to_string())?),
@@ -490,109 +565,23 @@ pub async fn edge(
         ),
         None => (String::new(), ""),
     };
-    let envelope = json!({
+    let packet = json!({
         "method": method,
         "path": path,
         "body": encoded,
         "content_type": ctype,
     });
-
-    let url = format!("{cur}/api/edge/request");
-    let referer = format!("{cur}/");
-    let token = token.map(|s| s.to_string());
-
-    static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let line_host = url::Url::parse(&cur)
-        .unwrap()
-        .host_str()
-        .unwrap()
-        .to_string();
     let operation = edge_operation(path);
-    let mut attempt = 0;
-    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
-    // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
+    // 取播放地址的 POST 没有副作用，和 GET 一样允许重试；登录/注册等不重试。
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
+    let token_owned = token.map(|s| s.to_string());
     let value = with_retry(can_retry, || {
-        attempt += 1;
-        let attempt = attempt;
-        let envelope = envelope.clone();
-        let token = token.clone();
-        let url = url.clone();
-        let referer = referer.clone();
-        let line_host = line_host.clone();
+        let cur = cur.clone();
+        let packet = packet.clone();
+        let token = token_owned.clone();
         async move {
-            let started = Instant::now();
-            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
-            let mut status_code = None;
-            let mut headers_ms = None;
-            let mut target_host = line_host.clone();
-            let mut response_kind = "unknown";
-            let mut gateway = "other";
-            let result = async {
-                let mut next = network_policy::parse_target(&url)?;
-                for hop in 0..=5 {
-                    let (target, client) = client_for(next.as_str()).await?;
-                    target_host = target.host_str().unwrap_or("").to_string();
-                    let mut req = client
-                        .post(target.clone())
-                        .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
-                    if let Some(t) = token.as_deref() {
-                        if !t.is_empty() {
-                            req = req.header("Authorization", format!("Bearer {t}"));
-                        }
-                    }
-                    let resp = req.send().await.map_err(|e| err_text(&e))?;
-                    let status = resp.status();
-                    status_code = Some(status.as_u16());
-                    headers_ms = Some(started.elapsed().as_millis() as u64);
-                    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    response_kind = if ctype.contains("json") { "json" } else if ctype.contains("html") { "html" } else { "other" };
-                    gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
-                    // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
-                    if status.is_redirection() {
-                        if hop == 5 {
-                            return Err("重定向次数超过限制".into());
-                        }
-                        let location = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|h| h.to_str().ok())
-                            .ok_or("重定向缺少有效 Location")?;
-                        next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
-                        continue;
-                    }
-                    let text = resp.text().await.map_err(|e| err_text(&e))?;
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err("401".to_string());
-                    }
-                    if !status.is_success() {
-                        return Err(format!(
-                            "HTTP {status}: {}",
-                            text.chars().take(160).collect::<String>()
-                        ));
-                    }
-                    if text.trim().is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    return serde_json::from_str::<Value>(&text)
-                        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()));
-                }
-                Err("重定向次数超过限制".into())
-            }.await;
-            crate::playback_log::record("api.end", json!({
-                "request": request, "attempt": attempt, "operation": operation, "method": method,
-                "line_host": line_host, "target_host": target_host, "status": status_code,
-                "headers_ms": headers_ms, "elapsed_ms": started.elapsed().as_millis() as u64,
-                "response_kind": response_kind, "gateway": gateway,
-                "business_status": result.as_ref().ok().and_then(|v: &Value| v.get("status")).and_then(Value::as_i64),
-                "error_kind": result.as_ref().err().map(|e: &String| crate::playback_log::error_kind(e)),
-                "retryable": can_retry && result.as_ref().err().is_some_and(|e| retryable_error(e)),
-            }));
-            result
+            crate::edge_crypto::encrypted_call(&cur, scope, &packet, token.as_deref()).await
         }
     })
     .await?;
@@ -697,6 +686,30 @@ mod tests {
     }
 
     #[test]
+    fn business_paths_map_to_scopes_like_the_website() {
+        for (method, path, scope) in [
+            ("POST", "/api/account/loginByPassword", "user"),
+            ("POST", "/api/account/registerByPassword", "user"),
+            ("GET", "/api/account/me", "user"),
+            ("POST", "/api/videos/42/comments", "user"),
+            ("POST", "/api/videos/42/like", "user"),
+            ("DELETE", "/api/videos/42/collect", "user"),
+            ("POST", "/api/users/7/follow", "user"),
+            ("POST", "/api/videos/42/episodes/3/playback", "playback"),
+            ("GET", "/api/videos/42/play?ep=3", "playback"),
+            ("GET", "/api/videos?page=1&size=20", "public"),
+            ("GET", "/api/videos/category/duanju?page=1", "public"),
+            ("GET", "/api/ranks/hot", "public"),
+            ("GET", "/api/posts?page=1", "public"),
+            ("GET", "/api/videos/42", "dynamic"),
+            ("GET", "/api/posts/42", "dynamic"),
+            ("GET", "/api/search?q=x", "dynamic"),
+        ] {
+            assert_eq!(scope_for(method, path).unwrap(), scope, "{method} {path}");
+        }
+    }
+
+    #[test]
     fn api_operation_labels_exclude_user_input() {
         for (path, expected) in [
             ("/api/videos?page=1&size=10", "feed"),
@@ -763,31 +776,6 @@ mod tests {
         assert!(cached_client(&cache, "true:example.com:443", now + CLIENT_TTL).is_none());
         assert!(cached_client(&cache, "false:example.com:443", now).is_none());
         assert!(cached_client(&cache, "true:example.com:8443", now).is_none());
-    }
-
-    #[test]
-    fn edge_redirects_only_replay_anonymous_reads() {
-        let current = url::Url::parse("https://huangguoai.ai/api/edge/request").unwrap();
-        assert_eq!(
-            edge_redirect_target(
-                &current,
-                301,
-                "https://huangguoai.com/api/edge/request",
-                true
-            )
-            .unwrap()
-            .host_str(),
-            Some("huangguoai.com")
-        );
-        assert!(edge_redirect_target(&current, 302, "/next", true).is_ok());
-        for status in [301, 302, 303, 307, 308] {
-            assert!(edge_redirect_target(&current, status, "/next", false).is_err());
-        }
-        for status in [307, 308] {
-            assert!(edge_redirect_target(&current, status, "/next", true).is_err());
-        }
-        assert!(edge_redirect_target(&current, 301, "http://example.com/", true).is_err());
-        assert!(edge_redirect_target(&current, 301, "https://127.0.0.1/", true).is_err());
     }
 
     #[test]

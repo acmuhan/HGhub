@@ -37,6 +37,13 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
 aes = "0.8"
+# 站点加密通道 dx150-edge-v1（见 src/edge_crypto.rs）：
+# ECDH P-256 → HKDF-SHA256 → AES-256-GCM，对应官网 edge-api-crypto.js。
+aes-gcm = "0.10"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
 base64 = "0.22"
 percent-encoding = "2"
 once_cell = "1"
